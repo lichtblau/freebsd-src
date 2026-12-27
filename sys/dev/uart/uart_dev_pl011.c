@@ -33,6 +33,7 @@
 #include <sys/systm.h>
 #include <sys/kernel.h>
 #include <sys/bus.h>
+#include <sys/callout.h>
 
 #include <machine/bus.h>
 #include <machine/machdep.h>
@@ -337,6 +338,8 @@ uart_pl011_getc(struct uart_bas *bas, struct mtx *hwmtx)
 struct uart_pl011_softc {
 	struct uart_softc	base;
 	uint16_t		imsc; /* Interrupt mask */
+	struct callout		tx_callout;
+	bool			tx_callout_initialized;
 };
 
 static int uart_pl011_bus_attach(struct uart_softc *);
@@ -417,6 +420,12 @@ uart_pl011_bus_attach(struct uart_softc *sc)
 	psc = (struct uart_pl011_softc *)sc;
 	bas = &sc->sc_bas;
 
+	if (!psc->tx_callout_initialized) {
+		callout_init_mtx(&psc->tx_callout, sc->sc_hwmtx,
+		    CALLOUT_RETURNUNLOCKED);
+		psc->tx_callout_initialized = true;
+	}
+
 	/* Enable interrupts */
 	psc->imsc = (UART_RXREADY | RIS_RTIM | UART_TXEMPTY);
 	__uart_setreg(bas, UART_IMSC, psc->imsc);
@@ -430,6 +439,16 @@ uart_pl011_bus_attach(struct uart_softc *sc)
 static int
 uart_pl011_bus_detach(struct uart_softc *sc)
 {
+	struct uart_pl011_softc *psc;
+
+	psc = (struct uart_pl011_softc *)sc;
+	if (psc->tx_callout_initialized) {
+		uart_lock(sc->sc_hwmtx);
+		callout_stop(&psc->tx_callout);
+		uart_unlock(sc->sc_hwmtx);
+		callout_drain(&psc->tx_callout);
+		psc->tx_callout_initialized = false;
+	}
 
 	return (0);
 }
@@ -475,7 +494,7 @@ uart_pl011_bus_ipend(struct uart_softc *sc)
 {
 	struct uart_pl011_softc *psc;
 	struct uart_bas *bas;
-	uint32_t ints;
+	uint32_t fr, ints;
 	int ipend;
 
 	psc = (struct uart_pl011_softc *)sc;
@@ -491,7 +510,11 @@ uart_pl011_bus_ipend(struct uart_softc *sc)
 		ipend |= SER_INT_BREAK;
 	if (ints & RIS_OE)
 		ipend |= SER_INT_OVERRUN;
-	if (ints & UART_TXEMPTY) {
+	fr = __uart_getreg(bas, UART_FR);
+	if (ints & UART_TXEMPTY)
+		callout_stop(&psc->tx_callout);
+	if ((ints & UART_TXEMPTY) ||
+	    (sc->sc_polled && sc->sc_txbusy && (fr & FR_TXFE))) {
 		if (sc->sc_txbusy)
 			ipend |= SER_INT_TXIDLE;
 
@@ -616,12 +639,47 @@ uart_pl011_bus_setsig(struct uart_softc *sc, int sig)
 	return (0);
 }
 
+static void
+uart_pl011_tx_timeout(void *arg)
+{
+	struct uart_softc *sc;
+	struct uart_pl011_softc *psc;
+	struct uart_bas *bas;
+	uint32_t fr;
+	bool txidle;
+
+	sc = arg;
+	psc = (struct uart_pl011_softc *)sc;
+	bas = &sc->sc_bas;
+
+	if (sc->sc_leaving || !sc->sc_txbusy) {
+		mtx_unlock_spin(sc->sc_hwmtx);
+		return;
+	}
+
+	fr = __uart_getreg(bas, UART_FR);
+	txidle = (fr & FR_TXFE) != 0;
+	if (txidle) {
+		sc->sc_txbusy = 0;
+		__uart_setreg(bas, UART_IMSC, psc->imsc & ~UART_TXEMPTY);
+	} else if (!sc->sc_polled) {
+		callout_reset(&psc->tx_callout, MAX(1, hz / 1000),
+		    uart_pl011_tx_timeout, sc);
+	}
+	mtx_unlock_spin(sc->sc_hwmtx);
+
+	if (txidle)
+		uart_sched_softih(sc, SER_INT_TXIDLE);
+}
+
 static int
 uart_pl011_bus_transmit(struct uart_softc *sc)
 {
 	struct uart_pl011_softc *psc;
 	struct uart_bas *bas;
+	uint32_t fr;
 	int i;
+	bool txidle;
 
 	psc = (struct uart_pl011_softc *)sc;
 	bas = &sc->sc_bas;
@@ -636,7 +694,19 @@ uart_pl011_bus_transmit(struct uart_softc *sc)
 	sc->sc_txbusy = 1;
 	__uart_setreg(bas, UART_IMSC, psc->imsc);
 
+	fr = __uart_getreg(bas, UART_FR);
+	txidle = (fr & FR_TXFE) != 0;
+	if (txidle) {
+		sc->sc_txbusy = 0;
+		__uart_setreg(bas, UART_IMSC, psc->imsc & ~UART_TXEMPTY);
+	} else if (!sc->sc_polled && !sc->sc_leaving) {
+		callout_reset(&psc->tx_callout, MAX(1, hz / 1000),
+		    uart_pl011_tx_timeout, sc);
+	}
 	uart_unlock(sc->sc_hwmtx);
+
+	if (txidle)
+		uart_sched_softih(sc, SER_INT_TXIDLE);
 
 	return (0);
 }
